@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# switch_gpu: choose which GPU a MacBookPro11,5 (Intel Iris Pro + AMD R9 M370X) uses.
+#
+#   switch_gpu status   show the current setup, GPU power state and temperatures
+#   switch_gpu intel    boot on the Intel iGPU and power off the AMD dGPU (cool, quiet)
+#   switch_gpu amd      boot on the AMD dGPU (the firmware default)
+#
+# The change takes effect after a reboot: the Mac firmware picks the boot GPU
+# from the EFI variable "gpu-power-prefs", and the internal panel is wired
+# through the gmux to whichever GPU that is.
+#
+# In intel mode a small systemd service runs at boot and writes OFF to
+# vga_switcheroo, so apple-gmux cuts power to the AMD chip.
+#
+# Note: on this model the external ports (HDMI, Thunderbolt/Mini DisplayPort
+# video) are wired to the AMD GPU only. In intel mode, external monitors won't work.
+
+set -euo pipefail
+
+EFI_VAR=/sys/firmware/efi/efivars/gpu-power-prefs-fa4ce28d-b62f-4c99-9cc3-6815686e30f9
+SWITCHEROO=/sys/kernel/debug/vgaswitcheroo/switch
+DGPU_PCI=/sys/bus/pci/devices/0000:01:00.0
+IGPU_PCI=/sys/bus/pci/devices/0000:00:02.0
+SERVICE=switch_gpu-dgpu-off.service
+SERVICE_FILE=/etc/systemd/system/$SERVICE
+
+die() { echo "switch_gpu: $*" >&2; exit 1; }
+
+as_root() {
+    if [[ $EUID -eq 0 ]]; then "$@"; else sudo "$@"; fi
+}
+
+efi_pref() {
+    # The first 4 bytes are the EFI attributes; the 5th byte is the value.
+    if [[ -e $EFI_VAR ]]; then
+        case "$(od -An -tx1 -j4 -N1 "$EFI_VAR" | tr -d ' ')" in
+            01) echo intel ;;
+            00) echo amd ;;
+            *)  echo unknown ;;
+        esac
+    else
+        echo "not set (firmware default is amd; the Mac firmware may also clear it after using it)"
+    fi
+}
+
+boot_gpu() {
+    if [[ -r $IGPU_PCI/boot_vga && $(cat "$IGPU_PCI/boot_vga") == 1 ]]; then
+        echo intel
+    elif [[ -r $DGPU_PCI/boot_vga && $(cat "$DGPU_PCI/boot_vga") == 1 ]]; then
+        echo amd
+    else
+        echo unknown
+    fi
+}
+
+write_efi_pref() {
+    local byte=$1    # 01 = intel, 00 = amd
+    [[ -d /sys/firmware/efi/efivars ]] || die "efivarfs is not mounted (/sys/firmware/efi/efivars)"
+    # efivarfs marks variables immutable; clear that so we can rewrite it.
+    if [[ -e $EFI_VAR ]]; then
+        as_root chattr -i "$EFI_VAR"
+    fi
+    # Attributes 0x07 = non-volatile | boot service | runtime access.
+    printf "\x07\x00\x00\x00\x${byte}\x00\x00\x00" | as_root tee "$EFI_VAR" >/dev/null
+    # Mark it immutable again, as efivarfs normally keeps it.
+    as_root chattr +i "$EFI_VAR" 2>/dev/null || true
+}
+
+install_service() {
+    as_root tee "$SERVICE_FILE" >/dev/null <<'EOF'
+[Unit]
+Description=Power off the AMD dGPU via vga_switcheroo (switch_gpu)
+After=systemd-modules-load.service sys-kernel-debug.mount
+ConditionPathIsDirectory=/sys/kernel/debug
+
+[Service]
+Type=oneshot
+# Wait up to 30 s for amdgpu to register with vga_switcheroo, then turn it off.
+ExecStart=/bin/sh -c 'for i in $(seq 30); do [ -w /sys/kernel/debug/vgaswitcheroo/switch ] && break; sleep 1; done; echo OFF > /sys/kernel/debug/vgaswitcheroo/switch'
+
+[Install]
+WantedBy=graphical.target
+EOF
+    as_root systemctl daemon-reload
+    as_root systemctl enable "$SERVICE" >/dev/null
+}
+
+remove_service() {
+    if [[ -e $SERVICE_FILE ]]; then
+        as_root systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+        as_root rm -f "$SERVICE_FILE"
+        as_root systemctl daemon-reload
+    fi
+}
+
+status() {
+    echo "Boot GPU next boot : $(efi_pref)"
+    echo "Running on         : $(boot_gpu)"
+    if [[ -r $DGPU_PCI/power_state ]]; then
+        local ps
+        ps=$(cat "$DGPU_PCI/power_state")
+        case $ps in
+            D0)   echo "AMD power state    : $ps (on)" ;;
+            D3*)  echo "AMD power state    : $ps (off; gmux cuts power, the kernel may still report D3hot)" ;;
+            *)    echo "AMD power state    : $ps" ;;
+        esac
+    fi
+    if [[ -e $SERVICE_FILE ]]; then
+        echo "dGPU-off service   : installed ($(systemctl is-enabled "$SERVICE" 2>/dev/null || echo unknown))"
+    else
+        echo "dGPU-off service   : not installed"
+    fi
+    if [[ -r $SWITCHEROO ]]; then
+        echo "vga_switcheroo     :"
+        sed 's/^/    /' "$SWITCHEROO"
+    fi
+    if command -v sensors >/dev/null; then
+        echo "Temperatures       :"
+        sensors 2>/dev/null | grep -E '^(Package id 0|edge|Left side|Right side)' | sed 's/^/    /'
+    fi
+}
+
+case "${1:-status}" in
+    status)
+        status
+        ;;
+    intel|igpu|integrated)
+        write_efi_pref 01
+        install_service
+        echo "Set to Intel. Reboot to switch; the AMD GPU will be powered off at boot."
+        echo "External monitors won't work until you run: switch_gpu amd"
+        ;;
+    amd|dgpu|discrete)
+        write_efi_pref 00
+        remove_service
+        echo "Set to AMD. Reboot to switch."
+        ;;
+    -h|--help|help)
+        sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    *)
+        die "unknown option '$1' (use: status | intel | amd)"
+        ;;
+esac
